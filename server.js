@@ -11,6 +11,7 @@ const port = process.env.PORT || 8000;
 const TMDB_API_KEY = process.env.TMDB_API_KEY;
 const TRAKT_CLIENT_ID = process.env.TRAKT_CLIENT_ID;
 const TRAKT_CLIENT_SECRET = process.env.TRAKT_CLIENT_SECRET;
+const TVDB_API_KEY = process.env.TVDB_API_KEY;
 
 let TRAKT_ACCESS_TOKEN = process.env.TRAKT_ACCESS_TOKEN;
 let TRAKT_REFRESH_TOKEN = process.env.TRAKT_REFRESH_TOKEN;
@@ -83,26 +84,97 @@ async function refreshTraktToken() {
 
 // --- API Helpers ---
 
+let TVDB_TOKEN = null;
+let tvdbTokenPromise = null;
+
+async function getTvdbToken(forceRefresh = false) {
+    if (!TVDB_API_KEY) return null;
+    if (TVDB_TOKEN && !forceRefresh) return TVDB_TOKEN;
+    if (tvdbTokenPromise) return tvdbTokenPromise;
+
+    tvdbTokenPromise = (async () => {
+        try {
+            const res = await axios.post('https://api4.thetvdb.com/v4/login', { apikey: TVDB_API_KEY });
+            TVDB_TOKEN = res.data.data.token;
+            return TVDB_TOKEN;
+        } catch (err) {
+            console.error("Error fetching TVDB token:", err.message);
+            return null;
+        } finally {
+            tvdbTokenPromise = null;
+        }
+    })();
+    return tvdbTokenPromise;
+}
+
+async function getTvdbEpisodeImage(tvdbId, season, episode, isRetry = false) {
+    const token = await getTvdbToken();
+    if (!token || !tvdbId) return null;
+
+    try {
+        const extRes = await axios.get(`https://api4.thetvdb.com/v4/series/${tvdbId}/extended?meta=episodes`, {
+            headers: { Authorization: `Bearer ${token}` }
+        });
+        if (extRes.data?.data?.episodes) {
+            const ep = extRes.data.data.episodes.find(e => e.seasonNumber === season && (e.number === episode || e.episodeNumber === episode));
+            if (ep && ep.image) {
+                return ep.image;
+            }
+        }
+        return null;
+    } catch (err) {
+        if (err.response?.status === 401 && !isRetry) {
+            await getTvdbToken(true);
+            return getTvdbEpisodeImage(tvdbId, season, episode, true);
+        }
+        console.error(`TVDB fetch error for tvdbId ${tvdbId}:`, err.message);
+        return null;
+    }
+}
+
 async function getTmdbData(imdbId, season, episode) {
     try {
         const findRes = await axios.get(`https://api.themoviedb.org/3/find/${imdbId}?api_key=${TMDB_API_KEY}&external_source=imdb_id`);
         if (!findRes.data.tv_results.length) return null;
-        
+
         const showDetails = findRes.data.tv_results[0];
         const tmdbShowId = showDetails.id;
         const showBackdrop = showDetails.backdrop_path;
 
         const epRes = await axios.get(`https://api.themoviedb.org/3/tv/${tmdbShowId}/season/${season}/episode/${episode}?api_key=${TMDB_API_KEY}`);
-        
+
         let imageUrl = null;
+        const backdropUrl = showBackdrop ? `https://image.tmdb.org/t/p/original${showBackdrop}` : null;
+
         if (epRes.data.still_path) {
             imageUrl = `https://image.tmdb.org/t/p/original${epRes.data.still_path}`;
-        } else if (showBackdrop) {
-            imageUrl = `https://image.tmdb.org/t/p/original${showBackdrop}`;
+        } else {
+            let tvdbImageUrl = null;
+            if (TVDB_API_KEY) {
+                try {
+                    const extIdsRes = await axios.get(`https://api.themoviedb.org/3/tv/${tmdbShowId}/external_ids?api_key=${TMDB_API_KEY}`);
+                    if (extIdsRes.data.tvdb_id) {
+                        tvdbImageUrl = await getTvdbEpisodeImage(extIdsRes.data.tvdb_id, season, episode);
+                    }
+                } catch (err) {
+                    console.error("TVDB fallback error:", err.message);
+                }
+            }
+
+            if (tvdbImageUrl) {
+                if (!tvdbImageUrl.startsWith('http')) {
+                    const cleanPath = tvdbImageUrl.replace(/^\//, '');
+                    tvdbImageUrl = `https://artworks.thetvdb.com/${cleanPath.startsWith('banners/') ? '' : 'banners/'}${cleanPath}`;
+                }
+                imageUrl = tvdbImageUrl;
+            } else if (showBackdrop) {
+                imageUrl = backdropUrl;
+            }
         }
 
         return {
             imageUrl: imageUrl,
+            backdropUrl: backdropUrl,
             airDate: epRes.data.air_date ? new Date(epRes.data.air_date) : null
         };
     } catch (error) {
@@ -126,8 +198,8 @@ async function getTraktData(imdbId, season, episode, isRetry = false) {
         ]);
 
         const data = watchedRes.data;
-        
-        const playback = playbackRes.data.find(item => 
+
+        const playback = playbackRes.data.find(item =>
             item.show?.ids?.imdb === imdbId && item.episode?.season === season && item.episode?.number === episode
         );
 
@@ -137,7 +209,7 @@ async function getTraktData(imdbId, season, episode, isRetry = false) {
             const startedAt = new Date(watching.started_at).getTime();
             const expiresAt = new Date(watching.expires_at).getTime();
             const now = new Date().getTime();
-            
+
             if (expiresAt > startedAt && now >= startedAt) {
                 activeProgress = ((now - startedAt) / (expiresAt - startedAt)) * 100;
                 activeProgress = Math.max(1, Math.min(activeProgress, 99));
@@ -146,11 +218,13 @@ async function getTraktData(imdbId, season, episode, isRetry = false) {
             }
         }
 
-        const hasStartedShow = data.aired > 0 && data.completed > 0;
+        const showHasPlayback = playbackRes.data.some(item => item.show?.ids?.imdb === imdbId);
+        const isWatchingShow = watching && watching.type === 'episode' && watching.show?.ids?.imdb === imdbId;
+        const hasStartedShow = (data.aired > 0 && data.completed > 0) || showHasPlayback || isWatchingShow;
         const isWatched = data.seasons?.find(s => s.number === season)?.episodes?.find(e => e.number === episode)?.completed;
         const isLastWatched = data.last_episode && data.last_episode.season === season && data.last_episode.number === episode;
         const nextEp = data.next_episode;
-        
+
         let nextEpisodeLabel = "Next Episode";
         const lastWatchedAt = data.last_watched_at ? new Date(data.last_watched_at) : null;
         const nextAirDate = nextEp?.first_aired ? new Date(nextEp.first_aired) : null;
@@ -163,7 +237,7 @@ async function getTraktData(imdbId, season, episode, isRetry = false) {
         } else {
             nextEpisodeLabel = isNewRelease ? "New Episode" : "Next Episode";
         }
-        
+
         // LOGIC UPGRADE: Calendar-aware "Coming Soon" & Exact Time Check
         let comingSoonText = null;
         const isThisNextEpisode = nextEp && nextEp.season === season && nextEp.number === episode;
@@ -174,7 +248,7 @@ async function getTraktData(imdbId, season, episode, isRetry = false) {
                 // Apply countdown to BOTH the last watched card AND the upcoming un-aired card
                 if (isLastWatched || isThisNextEpisode) {
                     const isToday = now.toLocaleDateString() === nextAirDate.toLocaleDateString();
-                    
+
                     const tomorrow = new Date(now);
                     tomorrow.setDate(tomorrow.getDate() + 1);
                     const isTomorrow = tomorrow.toLocaleDateString() === nextAirDate.toLocaleDateString();
@@ -255,7 +329,7 @@ function buildSvgOverlay(width, height, content) {
     </svg>`);
 }
 
-async function createThumbnail(imageUrl, season, episode, traktStatus, tmdbAirDate) {
+async function createThumbnail(imageUrl, backdropUrl, season, episode, traktStatus, tmdbAirDate) {
     const { progress, isNext, comingSoonText, nextEpisodeLabel, hasStartedShow, nextSeasonNum, nextEpisodeNum, nextAirDate } = traktStatus;
     const CARD_WIDTH = 2000;
     const CARD_HEIGHT = 1125;
@@ -263,22 +337,27 @@ async function createThumbnail(imageUrl, season, episode, traktStatus, tmdbAirDa
     const BAR_WIDTH = CARD_WIDTH - (PADDING_X * 2);
     const now = new Date();
 
-    let imageBuffer;
-    if (imageUrl) {
+    let imageBuffer = null;
+    const urlsToTry = [];
+    if (imageUrl) urlsToTry.push(imageUrl);
+    if (backdropUrl && backdropUrl !== imageUrl) urlsToTry.push(backdropUrl);
+
+    for (const url of urlsToTry) {
         try {
-            const response = await axios.get(imageUrl, { responseType: 'arraybuffer' });
+            const response = await axios.get(url, { responseType: 'arraybuffer' });
             imageBuffer = Buffer.from(response.data, 'binary');
+            break; // Stop at the first image that successfully downloads
         } catch (e) {
-            imageBuffer = await sharp({
-                create: { width: CARD_WIDTH, height: CARD_HEIGHT, channels: 3, background: { r: 25, g: 25, b: 25 } }
-            }).jpeg().toBuffer();
+            console.error(`Failed to fetch image from ${url}:`, e.message);
         }
-    } else {
+    }
+
+    if (!imageBuffer) {
         imageBuffer = await sharp({
             create: { width: CARD_WIDTH, height: CARD_HEIGHT, channels: 3, background: { r: 25, g: 25, b: 25 } }
         }).jpeg().toBuffer();
     }
-    
+
     const baseBuffer = await sharp(imageBuffer)
         .resize({ width: CARD_WIDTH, height: CARD_HEIGHT, fit: 'cover', position: 'center' })
         .toBuffer();
@@ -286,7 +365,7 @@ async function createThumbnail(imageUrl, season, episode, traktStatus, tmdbAirDa
     // LOGIC UPGRADE: Trakt Time Override
     const traktNextAirDate = nextAirDate ? new Date(nextAirDate) : null;
     let hasAired = tmdbAirDate && tmdbAirDate <= now;
-    
+
     // If we are looking at the Next Episode, strictly trust Trakt's timestamp, not TMDB's day-level date
     if (isNext && traktNextAirDate) {
         hasAired = traktNextAirDate <= now;
@@ -310,7 +389,7 @@ async function createThumbnail(imageUrl, season, episode, traktStatus, tmdbAirDa
             // COMING SOON (Both Previous Episode and Un-aired Next Episode)
             const targetSeason = nextSeasonNum !== undefined ? nextSeasonNum : season;
             const targetEpisode = nextEpisodeNum !== undefined ? nextEpisodeNum : episode + 1;
-            
+
             overlayContent = `
                 <text x="${PADDING_X}" y="990" class="font-sf text-main">${comingSoonText}</text>
                 <text x="${PADDING_X}" y="1072" class="font-sf text-main">Season ${targetSeason}, Episode ${targetEpisode}</text>`;
@@ -341,7 +420,7 @@ app.get('/thumbnail/:imdb_id/:filename', async (req, res) => {
 
         if (!tmdb) return res.status(404).send("Show not found");
 
-        const finalImage = await createThumbnail(tmdb.imageUrl, season, episode, trakt, tmdb.airDate);
+        const finalImage = await createThumbnail(tmdb.imageUrl, tmdb.backdropUrl, season, episode, trakt, tmdb.airDate);
 
         res.set('Content-Type', 'image/jpeg').send(finalImage);
     } catch (error) {
