@@ -175,7 +175,8 @@ async function getTmdbData(imdbId, season, episode) {
         return {
             imageUrl: imageUrl,
             backdropUrl: backdropUrl,
-            airDate: epRes.data.air_date ? new Date(epRes.data.air_date) : null
+            airDate: epRes.data.air_date ? new Date(epRes.data.air_date) : null,
+            runtime: epRes.data.runtime || null
         };
     } catch (error) {
         return null;
@@ -329,7 +330,7 @@ function buildSvgOverlay(width, height, content) {
     </svg>`);
 }
 
-async function createThumbnail(imageUrl, backdropUrl, season, episode, traktStatus, tmdbAirDate) {
+async function createThumbnail(imageUrl, backdropUrl, season, episode, traktStatus, tmdbData) {
     const { progress, isNext, comingSoonText, nextEpisodeLabel, hasStartedShow, nextSeasonNum, nextEpisodeNum, nextAirDate } = traktStatus;
     const CARD_WIDTH = 2000;
     const CARD_HEIGHT = 1125;
@@ -364,7 +365,7 @@ async function createThumbnail(imageUrl, backdropUrl, season, episode, traktStat
 
     // LOGIC UPGRADE: Trakt Time Override
     const traktNextAirDate = nextAirDate ? new Date(nextAirDate) : null;
-    let hasAired = tmdbAirDate && tmdbAirDate <= now;
+    let hasAired = tmdbData.airDate && tmdbData.airDate <= now;
 
     // If we are looking at the Next Episode, strictly trust Trakt's timestamp, not TMDB's day-level date
     if (isNext && traktNextAirDate) {
@@ -396,6 +397,30 @@ async function createThumbnail(imageUrl, backdropUrl, season, episode, traktStat
         }
     }
 
+    if (overlayContent === "" && tmdbData.runtime && hasAired) {
+        const totalMinutes = tmdbData.runtime;
+        let runtimeText = '';
+
+        if (totalMinutes >= 60) {
+            const hours = Math.floor(totalMinutes / 60);
+            const minutes = totalMinutes % 60;
+            runtimeText = `${hours}h`;
+            if (minutes > 0) {
+                runtimeText += ` ${minutes}m`;
+            }
+        } else {
+            runtimeText = `${totalMinutes}m`;
+        }
+
+        const newFontSize = 112; // 102 * 1.1
+        const textY = CARD_HEIGHT - 80; // Position from bottom
+
+        overlayContent = `<defs>
+            <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="0" stdDeviation="5" flood-color="black" flood-opacity="1"/></filter>
+        </defs>
+        <text x="${PADDING_X}" y="${textY}" class="font-sf" style="font-size: ${newFontSize}px; font-weight: 600; fill: white; filter: url(#shadow);">${runtimeText}</text>`;
+    }
+
     const overlaySvg = buildSvgOverlay(CARD_WIDTH, CARD_HEIGHT, overlayContent);
     if (!overlaySvg) return baseBuffer;
 
@@ -420,7 +445,7 @@ app.get('/thumbnail/:imdb_id/:filename', async (req, res) => {
 
         if (!tmdb) return res.status(404).send("Show not found");
 
-        const finalImage = await createThumbnail(tmdb.imageUrl, tmdb.backdropUrl, season, episode, trakt, tmdb.airDate);
+        const finalImage = await createThumbnail(tmdb.imageUrl, tmdb.backdropUrl, season, episode, trakt, tmdb);
 
         res.set('Content-Type', 'image/jpeg').send(finalImage);
     } catch (error) {
